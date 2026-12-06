@@ -1,5 +1,6 @@
 import { Chess } from 'chess.js';
 import { OPENINGS, findVariant } from './openings.js';
+import { ALTERNATIVES, altLine } from './alternatives.js';
 
 const $app = document.getElementById('app');
 const $title = document.getElementById('title');
@@ -121,6 +122,9 @@ function viewOpening(opId) {
 function createBoard(el, onSquare) {
   let flipped = false;
   const files = 'abcdefgh';
+  // Las piezas se escalan según el tamaño real de la casilla
+  const ro = new ResizeObserver(() => el.style.setProperty('--sq', el.clientWidth / 8 + 'px'));
+  ro.observe(el);
   function render(game, opts = {}) {
     const { selected, dots = [], last, hint, wrong } = opts;
     const board = game.board();
@@ -155,15 +159,18 @@ function createBoard(el, onSquare) {
     flip() { flipped = !flipped; },
     setFlipped(v) { flipped = v; },
     shake() { el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake'); },
+    destroy() { ro.disconnect(); },
   };
 }
+
+const VARIABLE_KEY = 'aperturas-rival-variable';
 
 function viewBoard(mode, opId, varId, isRandom) {
   const found = findVariant(opId, varId);
   if (!found) return (location.hash = '#/');
   const { opening, variant } = found;
-  const line = variant.moves.split(' ');
-  const notes = variant.notes || {};
+  const mainLine = variant.moves.split(' ');
+  const alts = ALTERNATIVES[key(opId, varId)] || [];
   setHeader(isRandom ? 'Repaso: ' + opening.name : variant.name, true);
 
   $app.innerHTML = `
@@ -174,8 +181,10 @@ function viewBoard(mode, opId, varId, isRandom) {
     </div>
     <div class="board-wrap"><div class="board" id="board"></div></div>
     <div class="status" id="status"></div>
+    <div id="altbox"></div>
     <div class="controls" id="controls"></div>
-    <div class="movelist" id="movelist"></div>`;
+    <div class="movelist" id="movelist"></div>
+    <div id="altlist"></div>`;
 
   document.querySelectorAll('#seg button').forEach((b) =>
     b.addEventListener('click', () => {
@@ -184,33 +193,47 @@ function viewBoard(mode, opId, varId, isRandom) {
   );
 
   const $status = document.getElementById('status');
+  const $altbox = document.getElementById('altbox');
   const $controls = document.getElementById('controls');
   const $moves = document.getElementById('movelist');
+  const $altlist = document.getElementById('altlist');
   const game = new Chess();
-  let ply = 0; // jugadas ya realizadas
+  let line = mainLine; // línea actual (principal o alternativa)
+  let curAlt = null; // desviación activa
+  let ply = 0;
   let last = null;
   const timers = [];
-  cleanup = () => timers.forEach(clearTimeout);
+  let board;
+  cleanup = () => { timers.forEach(clearTimeout); board?.destroy(); };
+
+  const noteFor = (i) => {
+    if (!curAlt) return variant.notes?.[i];
+    if (i < curAlt.at) return variant.notes?.[i];
+    if (i === curAlt.at) return `⚠️ <b>${esc(curAlt.name)}</b>: el rival se sale de la línea.`;
+    return `🛡️ ${esc(curAlt.idea)}`;
+  };
+  const altsAt = (p) => (curAlt ? [] : alts.filter((a) => a.at === p));
+  const moveLabel = (i) => `${Math.floor(i / 2) + 1}.${i % 2 ? '..' : ''} ${toEs(line[i])}`;
+  const altLabel = (a) => `${Math.floor(a.at / 2) + 1}.${a.at % 2 ? '..' : ''} ${toEs(a.move)}`;
 
   function renderMoveList(onClick) {
-    let h = '';
+    let h = curAlt ? `<div class="alt-tag">Línea alternativa: <b>${esc(curAlt.name)}</b></div>` : '';
     line.forEach((s, i) => {
       if (i % 2 === 0) h += `<span class="n">${i / 2 + 1}.</span>`;
-      const cls = i === ply - 1 ? 'cur' : i >= ply ? 'future' : '';
+      const cls = [i === ply - 1 ? 'cur' : i >= ply ? 'future' : ''];
+      if (curAlt && i === curAlt.at) cls.push('dev');
+      if (curAlt && i > curAlt.at) cls.push('resp');
+      if (mode === 's' && !curAlt && alts.some((a) => a.at === i)) cls.push('has-alt');
       const shown = mode === 'p' && i >= ply ? '···' : toEs(s);
-      h += `<span class="m ${cls}" data-i="${i}">${shown}</span> `;
+      h += `<span class="m ${cls.join(' ')}" data-i="${i}">${shown}</span> `;
     });
     $moves.innerHTML = h;
     if (onClick) $moves.querySelectorAll('[data-i]').forEach((x) => x.addEventListener('click', () => onClick(+x.dataset.i + 1)));
   }
 
-  function moveLabel(i) {
-    return `${Math.floor(i / 2) + 1}.${i % 2 ? '..' : ''} ${toEs(line[i])}`;
-  }
-
   // ----- Modo estudio -----
   if (mode === 's') {
-    const board = createBoard(document.getElementById('board'), () => {});
+    board = createBoard(document.getElementById('board'), () => {});
     board.setFlipped(variant.side === 'b');
     const goTo = (n) => {
       n = Math.max(0, Math.min(line.length, n));
@@ -220,22 +243,46 @@ function viewBoard(mode, opId, varId, isRandom) {
       ply = n;
       update();
     };
+    const enterAlt = (a) => { curAlt = a; line = altLine(mainLine, a); goTo(a.at + 1); };
+    const exitAlt = () => { const at = curAlt.at; curAlt = null; line = mainLine; goTo(at); };
+
     const update = () => {
       board.render(game, { last });
+      // Texto principal
       if (ply === 0) {
         $status.className = 'status';
-        $status.innerHTML = `Pulsa <b>▶</b> para avanzar jugada a jugada. ${variant.side === 'w' ? 'Esta línea se juega con <b>blancas</b>.' : 'Esta línea se juega con <b>negras</b>.'}`;
+        $status.innerHTML = `Pulsa <b>▶</b> para avanzar jugada a jugada. Esta línea se juega con <b>${variant.side === 'w' ? 'blancas' : 'negras'}</b>. Las jugadas con <span class="dot-mark"></span> tienen alternativas del rival.`;
       } else {
-        const note = notes[ply - 1];
-        $status.className = 'status';
-        $status.innerHTML = `<span class="mv">${moveLabel(ply - 1)}</span>${note ? esc(note) : ply === line.length ? '¡Fin de la línea! Ahora prueba a practicarla.' : ''}`;
+        const note = noteFor(ply - 1);
+        $status.className = 'status' + (curAlt && ply - 1 >= curAlt.at ? ' alt' : '');
+        $status.innerHTML = `<span class="mv">${moveLabel(ply - 1)}</span>${note || (ply === line.length ? (curAlt ? '✓ Respuesta completada: tu posición es cómoda.' : '¡Fin de la línea! Ahora prueba a practicarla.') : '')}`;
       }
+      // Caja de alternativas en esta posición
+      let box = '';
+      if (curAlt) {
+        box = `<div class="altbox"><div class="altbox-h">🔀 Si el rival juega <b>${toEs(curAlt.move)}</b> (${esc(curAlt.name)})</div>
+          <p>🛡️ ${esc(curAlt.idea)}</p>
+          <p class="muted">Respuesta: ${curAlt.reply.map((m, i) => `<b>${toEs(m)}</b>`).join(' ')}</p>
+          <button class="btn" id="exitAlt">↩ Volver a la línea principal</button></div>`;
+      } else {
+        const here = altsAt(ply);
+        if (here.length) {
+          box = `<div class="altbox"><div class="altbox-h">⚔️ Aquí tu rival también puede jugar:</div>
+            ${here.map((a) => `<button class="alt-btn" data-alt="${alts.indexOf(a)}"><b>${altLabel(a)}</b> · ${esc(a.name)}<span>${esc(a.idea)}</span></button>`).join('')}
+            <p class="muted">Toca una opción para ver cómo contrarrestarla en el tablero.</p></div>`;
+        }
+      }
+      $altbox.innerHTML = box;
+      $altbox.querySelectorAll('[data-alt]').forEach((b) => b.addEventListener('click', () => enterAlt(alts[+b.dataset.alt])));
+      document.getElementById('exitAlt')?.addEventListener('click', exitAlt);
+
       $controls.querySelectorAll('button').forEach((b) => {
         if (b.dataset.a === 'start' || b.dataset.a === 'prev') b.disabled = ply === 0;
         if (b.dataset.a === 'next' || b.dataset.a === 'end') b.disabled = ply === line.length;
       });
       renderMoveList(goTo);
     };
+
     $controls.innerHTML = `
       <button class="btn" data-a="flip">⇅</button>
       <button class="btn" data-a="start">⏮</button>
@@ -250,32 +297,58 @@ function viewBoard(mode, opId, varId, isRandom) {
       if (a === 'next') goTo(ply + 1);
       if (a === 'end') goTo(line.length);
     });
+
+    // Lista completa de desviaciones
+    if (alts.length) {
+      $altlist.innerHTML = `<div class="section-title">⚔️ Qué puede hacer tu rival (${alts.length})</div>` +
+        alts.map((a, i) => `
+          <button class="card alt-card" data-alt="${i}">
+            <h3><span>${altLabel(a)} · ${esc(a.name)}</span><span class="badge">en vez de ${toEs(mainLine[a.at])}</span></h3>
+            <p>🛡️ ${esc(a.idea)}</p>
+            <div class="moves-preview">Respuesta: ${a.reply.map(toEs).join(' ')}</div>
+          </button>`).join('');
+      $altlist.querySelectorAll('[data-alt]').forEach((b) =>
+        b.addEventListener('click', () => { enterAlt(alts[+b.dataset.alt]); window.scrollTo({ top: 0, behavior: 'smooth' }); })
+      );
+    }
     goTo(0);
     return;
   }
 
   // ----- Modo práctica -----
   let side = variant.side;
+  let variable = localStorage.getItem(VARIABLE_KEY) !== '0';
   let selected = null;
   let errors = 0;
   let hintSq = null;
   let wrongSq = null;
   let missesThisMove = 0;
   let busy = false;
-  const board = createBoard(document.getElementById('board'), onSquare);
+  board = createBoard(document.getElementById('board'), onSquare);
 
+  const sideLabel = () => `Jugar con ${side === 'w' ? 'negras' : 'blancas'}`;
+  const varLabel = () => (variable ? '🔀 Rival: variable' : '➡️ Rival: fijo');
   $controls.innerHTML = `
-    <button class="btn" data-a="side">Jugar con ${side === 'w' ? 'negras' : 'blancas'}</button>
     <button class="btn" data-a="hint">💡 Pista</button>
     <button class="btn" data-a="show">👁 Ver</button>
     <button class="btn" data-a="restart">↺</button>`;
-  $controls.addEventListener('click', (e) => {
-    const a = e.target.closest('button')?.dataset.a;
-    if (a === 'side') { side = side === 'w' ? 'b' : 'w'; e.target.closest('button').textContent = `Jugar con ${side === 'w' ? 'negras' : 'blancas'}`; start(); }
+  $altlist.innerHTML = `
+    <div class="controls" style="margin-top:10px">
+      <button class="btn" data-a="side">${sideLabel()}</button>
+      <button class="btn" data-a="var">${varLabel()}</button>
+    </div>
+    <p class="desc">Con <b>rival variable</b>, la app a veces se sale de la línea con una de las ${alts.length} desviaciones típicas y tendrás que contrarrestarla.</p>`;
+  const onCtl = (e) => {
+    const btn = e.target.closest('button');
+    const a = btn?.dataset.a;
+    if (a === 'side') { side = side === 'w' ? 'b' : 'w'; btn.textContent = sideLabel(); start(); }
+    if (a === 'var') { variable = !variable; localStorage.setItem(VARIABLE_KEY, variable ? '1' : '0'); btn.textContent = varLabel(); start(); }
     if (a === 'restart') start();
     if (a === 'hint') giveHint();
     if (a === 'show') showMove();
-  });
+  };
+  $controls.addEventListener('click', onCtl);
+  $altlist.addEventListener('click', onCtl);
 
   function expectedMove() {
     if (ply >= line.length) return null;
@@ -291,7 +364,9 @@ function viewBoard(mode, opId, varId, isRandom) {
   function start() {
     timers.forEach(clearTimeout);
     game.reset();
+    line = mainLine; curAlt = null;
     ply = 0; last = null; selected = null; errors = 0; hintSq = null; wrongSq = null; missesThisMove = 0; busy = false;
+    $altbox.innerHTML = '';
     board.setFlipped(side === 'b');
     draw();
     setStatus(`Juegas con <b>${side === 'w' ? 'blancas' : 'negras'}</b>. Reproduce la línea de memoria: toca una pieza y luego su casilla.`);
@@ -303,12 +378,24 @@ function viewBoard(mode, opId, varId, isRandom) {
     if (game.turn() !== side) {
       busy = true;
       timers.push(setTimeout(() => {
+        // ¿El rival se desvía? (solo si juegas el bando de la variante)
+        if (variable && !curAlt && side === variant.side) {
+          const here = alts.filter((a) => a.at === ply);
+          if (here.length && Math.random() < 0.45) {
+            curAlt = here[Math.floor(Math.random() * here.length)];
+            line = altLine(mainLine, curAlt);
+          }
+        }
         last = game.move(line[ply]);
         ply++;
         busy = false;
         draw();
-        const note = notes[ply - 1];
-        setStatus(`<span class="mv">${moveLabel(ply - 1)}</span>${note ? esc(note) : 'Tu turno.'}`);
+        if (curAlt && ply - 1 === curAlt.at) {
+          setStatus(`<span class="mv">${moveLabel(ply - 1)}</span>⚠️ ¡Tu rival se sale de la línea! (<b>${esc(curAlt.name)}</b>). ¿Cómo lo contrarrestas?`, 'alt');
+        } else {
+          const note = noteFor(ply - 1);
+          setStatus(`<span class="mv">${moveLabel(ply - 1)}</span>${note || 'Tu turno.'}`);
+        }
         nextTurn();
       }, 550));
     }
@@ -334,8 +421,8 @@ function viewBoard(mode, opId, varId, isRandom) {
       ply++;
       hintSq = null; wrongSq = null; missesThisMove = 0;
       draw();
-      const note = notes[ply - 1];
-      setStatus(`<span class="mv">✓ ${moveLabel(ply - 1)}</span>${note ? esc(note) : '¡Correcto!'}`, 'ok');
+      const note = noteFor(ply - 1);
+      setStatus(`<span class="mv">✓ ${moveLabel(ply - 1)}</span>${note || '¡Correcto!'}`, 'ok');
       nextTurn();
     } else {
       errors++;
@@ -345,7 +432,8 @@ function viewBoard(mode, opId, varId, isRandom) {
       if (missesThisMove >= 2 && exp) hintSq = exp.from;
       draw();
       timers.push(setTimeout(() => { wrongSq = null; draw(); }, 600));
-      setStatus(`✗ ${toEs(m.san)} no es la jugada de esta línea.${missesThisMove >= 2 ? ' Te marco la pieza que debes mover.' : ' Inténtalo de nuevo.'}`, 'bad');
+      const tip = curAlt && missesThisMove >= 2 ? ` 🛡️ ${esc(curAlt.idea)}` : '';
+      setStatus(`✗ ${toEs(m.san)} no es la jugada recomendada.${missesThisMove >= 2 ? ' Te marco la pieza que debes mover.' : ' Inténtalo de nuevo.'}${tip}`, 'bad');
     }
   }
 
@@ -355,14 +443,14 @@ function viewBoard(mode, opId, varId, isRandom) {
     if (hintSq !== exp.from) errors++;
     hintSq = exp.from;
     draw();
-    setStatus('💡 Mueve la pieza marcada en azul.');
+    setStatus(`💡 Mueve la pieza marcada en azul.${curAlt ? ` 🛡️ ${esc(curAlt.idea)}` : ''}`);
   }
   function showMove() {
     const exp = expectedMove();
     if (!exp || game.turn() !== side || busy) return;
     errors++;
-    setStatus(`👁 La jugada era <b>${toEs(exp.san)}</b>.`, 'bad');
     tryMove(exp);
+    setStatus(`👁 La jugada era <b>${toEs(exp.san)}</b>.${curAlt ? ` 🛡️ ${esc(curAlt.idea)}` : ''}`, 'bad');
   }
 
   function finish() {
@@ -381,6 +469,7 @@ function viewBoard(mode, opId, varId, isRandom) {
         <div class="big">${stars}</div>
         <h2>${errors === 0 ? '¡Perfecto!' : '¡Línea completada!'}</h2>
         ${isRandom ? `<p>Era: <b>${esc(variant.name)}</b></p>` : ''}
+        ${curAlt ? `<p>Tu rival jugó <b>${esc(curAlt.name)}</b> y lo contrarrestaste.</p>` : ''}
         <p>${errors === 0 ? 'Sin errores. Variante marcada como dominada.' : `Cometiste ${errors} error${errors > 1 ? 'es' : ''}. Repítela sin fallos para dominarla.`}</p>
         <div class="row">
           <button class="btn" data-a="again">↺ Repetir</button>
